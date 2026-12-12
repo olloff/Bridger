@@ -210,5 +210,164 @@ class TestLocalPriority(unittest.TestCase):
         self.assertEqual(m.calls, [None])
 
 
+class _FakeResponse:
+    def __init__(self, status=200, payload=None, text=""):
+        self.status = status
+        self._payload = payload
+        self._text = text
+
+    async def __aenter__(self): return self
+    async def __aexit__(self, *exc): return False
+    async def json(self, content_type=None): return self._payload
+    async def text(self): return self._text
+
+
+class _FakeSession:
+    closed = False
+
+    def __init__(self, response):
+        self.response = response
+        self.calls = []
+
+    def post(self, url, json=None, headers=None):
+        self.calls.append((url, json, headers))
+        return self.response
+
+
+class TestGeminiBackend(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        import tempfile
+        from bridge.transcription import gemini
+        self.mod = gemini
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def _file(self, name: str, content: bytes) -> str:
+        import os
+        path = os.path.join(self.tmp.name, name)
+        with open(path, "wb") as fh: fh.write(content)
+        return path
+
+    def _transcriber(self, response):
+        t = self.mod.GeminiTranscriber(api_key="g-key")
+        t._session = _FakeSession(response)
+        return t
+
+    @staticmethod
+    def _ok(text="привіт, як справи"):
+        return _FakeResponse(payload={
+            "id": "interactions/x", "status": "completed",
+            "steps": [{"type": "model_output", "content": [{"type": "text", "text": text}]}],
+        })
+
+    # -- config / factory -------------------------------------------------
+    def test_config_keys_and_defaults(self):
+        cfg = platform_voice_transcription_config({
+            "voice_transcription": {"enabled": True, "provider": "Gemini", "gemini_api_key": "  g-abc "}
+        })
+        self.assertEqual(cfg["provider"], "gemini")
+        self.assertEqual(cfg["gemini_api_key"], "g-abc")
+        self.assertEqual(cfg["gemini_model"], "gemini-transcribe-1")
+
+    def test_factory_requires_key(self):
+        self.assertIsNone(get_transcriber({"provider": "gemini"}))
+
+    def test_factory_returns_instance_and_accepts_google_alias(self):
+        t = get_transcriber({"provider": "gemini", "gemini_api_key": "g-1", "gemini_model": "gemini-3.5-transcribe"})
+        self.assertIsInstance(t, self.mod.GeminiTranscriber)
+        self.assertEqual((t.api_key, t.model), ("g-1", "gemini-3.5-transcribe"))
+        default = get_transcriber({"provider": "google", "gemini_api_key": "g-2"})
+        self.assertEqual(default.model, "gemini-transcribe-1")
+        # Same key + model → the same reusable instance (one HTTP session).
+        self.assertIs(get_transcriber({"provider": "google", "gemini_api_key": "g-2"}), default)
+
+    # -- language hints ---------------------------------------------------
+    def test_language_codes(self):
+        codes = self.mod.language_codes
+        self.assertEqual(codes(None), [])
+        self.assertEqual(codes("auto"), [])
+        self.assertEqual(codes("UK"), ["uk-UA"])
+        self.assertEqual(codes(["uk", "en", "ru"]), ["uk-UA", "en-US", "ru-RU"])
+        self.assertEqual(codes(["pt-pt", "cmn_hans_cn"]), ["pt-PT", "cmn-Hans-CN"])
+        # Unknown bare codes are dropped (auto-detect), duplicates collapse.
+        self.assertEqual(codes(["xx", "ru", "ru"]), ["ru-RU"])
+
+    # -- content sniffing -------------------------------------------------
+    def test_mime_is_taken_from_content_not_extension(self):
+        sniff = self.mod.sniff_mime
+        self.assertEqual(sniff("voice_t.ogg", b"OggS\x00\x02" + b"\0" * 10), "audio/ogg")
+        self.assertEqual(sniff("voice_t.ogg", b"ID3\x04\x00" + b"\0" * 11), "audio/mp3")
+        self.assertEqual(sniff("voice_t.ogg", b"\xff\xfb\x90\x00" + b"\0" * 12), "audio/mp3")
+        self.assertEqual(sniff("voice_t.ogg", b"\xff\xf1\x50\x80" + b"\0" * 12), "audio/aac")
+        self.assertEqual(sniff("voice_t.ogg", b"\x00\x00\x00\x1cftypM4A " + b"\0" * 4), "audio/m4a")
+        self.assertEqual(sniff("voice_t.ogg", b"RIFF\x24\x00\x00\x00WAVEfmt "), "audio/wav")
+        self.assertEqual(sniff("voice_t.ogg", b"fLaC" + b"\0" * 12), "audio/flac")
+        self.assertEqual(sniff("voice_t.ogg", b"\x1a\x45\xdf\xa3" + b"\0" * 12), "audio/webm")
+        # Unrecognized content falls back to the extension, then to ogg.
+        self.assertEqual(sniff("clip.flac", b"????"), "audio/flac")
+        self.assertEqual(sniff("clip.bin", b"????"), "audio/ogg")
+
+    # -- response parsing -------------------------------------------------
+    def test_extract_text_shapes(self):
+        extract = self.mod.extract_text
+        self.assertEqual(extract({"output_text": "  hi  "}), "hi")
+        self.assertEqual(extract({"steps": [
+            {"type": "thought", "content": [{"type": "text", "text": "ignore me"}]},
+            {"type": "model_output", "content": [
+                {"type": "text", "text": "one"}, {"type": "image", "data": "x"}, {"type": "text", "text": " two "},
+            ]},
+        ]}), "one two")
+        self.assertEqual(extract({"outputs": [{"type": "text", "text": "legacy"}]}), "legacy")
+        self.assertIsNone(extract({"steps": [{"type": "model_output", "content": [{"type": "text", "text": "  "}]}]}))
+        self.assertIsNone(extract("not a dict"))
+
+    # -- request ----------------------------------------------------------
+    async def test_request_shape_and_result(self):
+        import base64
+        audio = b"OggS" + b"\x01\x02\x03" * 50
+        path = self._file("voice_t.ogg", audio)
+        t = self._transcriber(self._ok())
+        self.assertEqual(await t.transcribe(path, language=["uk", "en", "ru"]), "привіт, як справи")
+
+        ((url, body, headers),) = t._session.calls
+        self.assertEqual(url, "https://generativelanguage.googleapis.com/v1beta/interactions")
+        self.assertNotIn("g-key", url)                      # key travels in a header only
+        self.assertEqual(headers["x-goog-api-key"], "g-key")
+        self.assertEqual(body["model"], "gemini-transcribe-1")
+        self.assertIs(body["store"], False)                 # no server-side retention
+        (part,) = body["input"]
+        self.assertEqual((part["type"], part["mime_type"]), ("audio", "audio/ogg"))
+        self.assertEqual(base64.b64decode(part["data"]), audio)
+        self.assertEqual(
+            body["generation_config"],
+            {"transcription_config": {"language_codes": ["uk-UA", "en-US", "ru-RU"]}},
+        )
+
+    async def test_auto_detect_sends_no_language_config(self):
+        path = self._file("voice_t.ogg", b"OggS....")
+        for language in (None, "auto", ["xx"]):
+            t = self._transcriber(self._ok("ok"))
+            self.assertEqual(await t.transcribe(path, language=language), "ok")
+            self.assertNotIn("generation_config", t._session.calls[0][1])
+
+    async def test_failures_return_none(self):
+        path = self._file("voice_t.ogg", b"OggS....")
+        t = self._transcriber(_FakeResponse(status=429, text='{"error": "quota"}'))
+        self.assertIsNone(await t.transcribe(path))
+        t = self._transcriber(_FakeResponse(payload={"status": "failed", "steps": []}))
+        self.assertIsNone(await t.transcribe(path))
+        t = self._transcriber(_FakeResponse(payload={"status": "completed", "steps": []}))
+        self.assertIsNone(await t.transcribe(path))  # e.g. a silent clip
+
+    async def test_oversized_or_missing_file_makes_no_request(self):
+        from unittest.mock import patch
+        path = self._file("voice_t.ogg", b"OggS....")
+        t = self._transcriber(self._ok())
+        with patch.object(self.mod, "_INLINE_MAX_BYTES", 4):
+            self.assertIsNone(await t.transcribe(path))
+        self.assertIsNone(await t.transcribe(path + ".missing"))
+        self.assertEqual(t._session.calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()

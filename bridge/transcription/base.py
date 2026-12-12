@@ -13,7 +13,7 @@ class Transcriber:
         clip, falling back to auto-detect when none does. Confidence-gated
         priority/fallback needs a per-language detection signal, which only
         the local backend has; the OpenAI backend treats a list as plain
-        auto-detect.
+        auto-detect, and the Gemini backend passes it on as language hints.
 
         Implementations must not raise; a failure (missing file, network
         error, model error) returns ``None`` so the caller can fall back

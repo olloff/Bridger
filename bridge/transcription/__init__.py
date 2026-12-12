@@ -1,11 +1,13 @@
 """
 Voice-message transcription.
 
-Two backends, each loaded lazily so the dependency only gets imported
+Three backends, each loaded lazily so the dependency only gets imported
 when actually used:
 
 * ``openai`` — calls the OpenAI Whisper API (no extra Python dep; uses
   aiohttp, which the bridge already pulls in). Needs an API key.
+* ``gemini`` — calls Google's Gemini API speech-to-text model (also plain
+  aiohttp). Needs an API key; honors a language priority list as hints.
 * ``local`` — runs faster-whisper on the host CPU. No key, no network.
   Adds ~50 MB of pip deps + a ~150 MB-1.5 GB model download on first
   use, so it's optional.
@@ -60,6 +62,16 @@ def get_transcriber(cfg: dict) -> "Transcriber | None":
                 api_key=key,
                 model=cfg.get("openai_model") or "whisper-1",
             )
+        return _TRANSCRIBERS[cache_key]
+    if provider in ("gemini", "google"):
+        key = cfg.get("gemini_api_key")
+        if not key:
+            logger.warning("voice_transcription provider=gemini requires gemini_api_key — disabled")
+            return None
+        from bridge.transcription.gemini import DEFAULT_MODEL, GeminiTranscriber
+        cache_key = ("gemini", key, cfg.get("gemini_model") or DEFAULT_MODEL)
+        if cache_key not in _TRANSCRIBERS:
+            _TRANSCRIBERS[cache_key] = GeminiTranscriber(api_key=key, model=cache_key[2])
         return _TRANSCRIBERS[cache_key]
     if provider in ("local", "faster-whisper", "faster_whisper", "whisper"):
         from bridge.transcription.local_whisper import LocalTranscriber

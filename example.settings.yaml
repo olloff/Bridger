@@ -87,19 +87,31 @@ platforms:
     #                            on the other side.
     # Both default off/on respectively; setting both false disables.
     # Provider "openai" uses the Whisper API (paid, ~$0.006/min, no GPU).
+    # Provider "gemini" uses Google's Gemini API speech-to-text model
+    # (paid, ~$0.003/min at the time of writing; key from
+    # https://aistudio.google.com/api-keys). It follows speech that switches
+    # language mid-clip and takes a language LIST as hints. Requests are
+    # sent with store=false; on Google's FREE tier submitted audio may
+    # still be used to improve their products — use a paid key for
+    # private chats. Clips over ~14 MB are skipped.
     # Provider "local" runs faster-whisper on the host CPU (free, slow on
     # a NAS — install separately: `pip install faster-whisper`).
     # voice_transcription:
     #   enabled: true
-    #   provider: openai             # or "local"
+    #   provider: openai             # or "gemini" / "local"
     #   openai_api_key: sk-...        # required if provider=openai
     #   openai_model: whisper-1       # default whisper-1
+    #   gemini_api_key: ...           # required if provider=gemini
+    #   gemini_model: gemini-transcribe-1  # default gemini-transcribe-1
     #   local_model: small            # tiny|base|small|medium|large (for provider=local)
     #   language: auto                # ISO code (en, ru, …), "auto", or a
     #                                 # priority LIST for fallback, e.g.
     #                                 #   language: [uk, en, ru]
     #                                 # → prefer Ukrainian, then English, then
     #                                 # Russian, falling back to auto-detect.
+    #                                 # (gemini: the list is passed as hints;
+    #                                 # local: confidence-gated; openai: a
+    #                                 # list means plain auto-detect.)
     #   max_duration_seconds: 600     # skip voice longer than this (10 min default)
     #   max_file_mb: 25               # refuse before download/API work
     #   transcribe_filtered_messages: false # true opts into pre-filter paid/CPU work

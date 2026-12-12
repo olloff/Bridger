@@ -113,9 +113,11 @@ def platform_voice_transcription_config(platform_cfg: dict) -> dict | None:
 
         voice_transcription:
           enabled: true
-          provider: openai          # or "local"
+          provider: openai          # or "gemini" / "local"
           openai_api_key: sk-...
           openai_model: whisper-1   # optional, default "whisper-1"
+          gemini_api_key: ...       # required if provider=gemini
+          gemini_model: gemini-transcribe-1  # optional
           local_model: small        # optional, default "small" (tiny|base|small|medium|large)
           language: auto            # ISO code, "auto", or a priority LIST:
                                     #   language: [uk, en, ru]
@@ -152,6 +154,8 @@ def platform_voice_transcription_config(platform_cfg: dict) -> dict | None:
         "provider": provider,
         "openai_api_key": (str(raw.get("openai_api_key") or "").strip() or None),
         "openai_model": (str(raw.get("openai_model") or "whisper-1").strip() or "whisper-1"),
+        "gemini_api_key": (str(raw.get("gemini_api_key") or "").strip() or None),
+        "gemini_model": (str(raw.get("gemini_model") or "gemini-transcribe-1").strip() or "gemini-transcribe-1"),
         "local_model": (str(raw.get("local_model") or "small").strip() or "small"),
         "language": language,
         "max_duration_seconds": max_dur,
