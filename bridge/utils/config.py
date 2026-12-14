@@ -166,6 +166,39 @@ def platform_voice_transcription_config(platform_cfg: dict) -> dict | None:
     }
 
 
+CATCH_UP_DEFAULT_MAX_AGE_HOURS = 24.0
+CATCH_UP_DEFAULT_MAX_MESSAGES = 100
+
+def platform_catch_up_config(platform_cfg: dict) -> dict | None:
+    """Return the catch-up config for a platform, or None if disabled.
+
+    After an outage (host freeze, restart, a gateway session too old to
+    resume) the platform re-reads the messages its source chats received in
+    the meantime and handles them as if they had just arrived. Schema::
+
+        catch_up:
+          enabled: true        # default true; `catch_up: false` also disables
+          max_age_hours: 24    # ignore messages older than this
+          max_messages: 100    # per chat; the newest ones win
+
+    The limits keep a long outage from flooding the destination chats."""
+    raw = (platform_cfg or {}).get("catch_up")
+    if raw is None: raw = {}
+    if isinstance(raw, bool): raw = {"enabled": raw}
+    if not isinstance(raw, dict) or not raw.get("enabled", True): return None
+
+    try: max_age_hours = float(raw.get("max_age_hours", CATCH_UP_DEFAULT_MAX_AGE_HOURS))
+    except (TypeError, ValueError): max_age_hours = CATCH_UP_DEFAULT_MAX_AGE_HOURS
+    try: max_messages = int(raw.get("max_messages", CATCH_UP_DEFAULT_MAX_MESSAGES))
+    except (TypeError, ValueError): max_messages = CATCH_UP_DEFAULT_MAX_MESSAGES
+    if max_age_hours <= 0 or max_messages <= 0: return None
+
+    return {
+        "max_age_seconds": min(max_age_hours, 7 * 24.0) * 3600.0,
+        "max_messages": min(max_messages, 500),
+    }
+
+
 def bridge_digest_config(bridge: dict) -> dict | None:
     """Return the digest config for *bridge*, or None if disabled.
 

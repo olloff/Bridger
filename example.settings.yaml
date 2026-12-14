@@ -164,7 +164,7 @@ platforms:
 
     # Optional: voice-message transcription for THIS platform — same
     # schema as Telegram's voice_transcription above. Discord voice
-    # messages are detected via attachment.duration_secs (only present
+    # messages are detected via the attachment's duration (only present
     # on real voice notes, not regular audio uploads). Configure
     # independently of Telegram: you can enable on one side only.
     # voice_transcription:
@@ -173,6 +173,17 @@ platforms:
     #   openai_api_key: sk-...
     #   reply_with_transcript: false
     #   bridge_with_transcript: true
+
+    # Optional: catch-up after an outage. When the bot reconnects with a
+    # new session (restart, host freeze, a long network cut), it re-reads
+    # what its SOURCE channels received in the meantime and handles those
+    # messages as if they had just arrived — filters, transcription and
+    # digest included. On by default; the limits keep a long outage from
+    # flooding the destination. `catch_up: false` turns it off.
+    # catch_up:
+    #   enabled: true
+    #   max_age_hours: 24     # ignore missed messages older than this
+    #   max_messages: 100     # per channel; the newest ones win
 
   # whatsapp:
     # destination_size_limit_mb: 64   # also the in-memory inbound cap

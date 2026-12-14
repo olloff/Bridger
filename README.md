@@ -177,6 +177,7 @@ This fork adds the following on top of upstream `MAymanKH/Bridger`:
 ### Operational
 
 - **Janitor** — background sweep deletes orphaned media (`max_age_seconds`, default 1 hour) and prunes old `bridge.db` mapping rows (`db_ttl_seconds`, default 30 days). Both knobs hot-reloadable.
+- **Discord catch-up after an outage** (`catch_up`, on by default) — when the bot comes back with a new gateway session (restart, host freeze, long network cut), it fetches the messages its source channels received in the meantime and handles them normally. Bounded by `max_age_hours` (24) and `max_messages` per channel (100).
 - **Discord login retry with linear backoff** — Discord's `40062` rate-limit lockouts no longer crash the bridge; retries with `Retry-After`-aware, jittered linear backoff, capped at 5 minutes.
 - **Timezone setting** (`timezone: Europe/Berlin`) — digest timestamps and any human-readable times use the configured zone. Includes `tzdata` in the Docker image.
 - **Reaction forwarding off by default** (`forward_reactions: false`) — was historically on; many users find cross-platform reaction notifications noisy.

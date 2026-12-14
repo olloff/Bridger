@@ -7,6 +7,8 @@ import contextlib
 import os
 import random
 import re
+import time
+from collections import OrderedDict
 import discord
 from discord.ext import commands
 from bridge import database
@@ -18,6 +20,7 @@ from bridge.utils.config import (
     effective_destination_size_limit_bytes,
     effective_max_split_parts, parse_max_split_parts,
     bridge_digest_config, platform_voice_transcription_config,
+    platform_catch_up_config,
 )
 from bridge.transcription import get_transcriber, transcription_slot
 from bridge.utils.media import get_unique_filepath
@@ -41,6 +44,17 @@ INCOMING_DOWNLOAD_FACTOR = 4
 logger = get_logger("discord")
 
 MESSAGE_CHUNK_LIMIT = 1800
+
+# Message ids remembered so a message that reaches us twice — once live and
+# once through catch-up — is handled only once.
+RECENT_IDS_KEPT = 5000
+
+_DISCORD_EPOCH_MS = 1420070400000
+
+
+def _snowflake_at(epoch_seconds: float) -> int:
+    """Smallest Discord id a message created at *epoch_seconds* could have."""
+    return max(0, int(epoch_seconds * 1000) - _DISCORD_EPOCH_MS) << 22
 
 
 def _escape_sender(s: str) -> str:
@@ -100,6 +114,11 @@ class DiscordPlatform(BasePlatform):
             allowed_mentions=self._allowed_mentions,
         )
         self._ready_event = asyncio.Event()
+        # Catch-up state: newest message id seen per source channel, the ids
+        # handled recently, and the running catch-up pass (if any).
+        self._last_seen: dict[int, int] = {}
+        self._recent_ids: "OrderedDict[int, None]" = OrderedDict()
+        self._catch_up_task: asyncio.Task | None = None
         self._register_handlers()
 
     def format_digest_body(self, entries: list[tuple[float, str, str]]) -> str:
@@ -158,6 +177,10 @@ class DiscordPlatform(BasePlatform):
         async def on_ready():
             logger.info("Discord bot is ready")
             self._ready_event.set()
+            # READY means a brand-new gateway session (first connect, or the
+            # old one could not be resumed), and Discord does not replay what
+            # was sent in between — unlike a RESUME. Go and fetch it.
+            self._start_catch_up()
 
         async def _on_message_safe(message: discord.Message) -> None:
             if message.author == self._bot.user: return
@@ -213,9 +236,14 @@ class DiscordPlatform(BasePlatform):
                 transcript = await self._maybe_transcribe(message)
             await self._handle_incoming_message(message, transcript=transcript)
 
+        # Catch-up feeds missed messages through the very same path.
+        self._dispatch_message = _on_message_safe
+
         @self._bot.event
         async def on_message(message: discord.Message):
             try:
+                if not self._first_sight(message.id): return
+                await self._advance_cursor(message)
                 await _on_message_safe(message)
             except Exception as exc:
                 # Last-resort guard: any unhandled exception during message
@@ -234,6 +262,108 @@ class DiscordPlatform(BasePlatform):
                 await self._handle_reaction(payload)
             except Exception as exc:
                 logger.error("Discord on_reaction crashed: %s", exc, exc_info=True)
+
+    # Catch-up after an outage
+    def _first_sight(self, message_id: int) -> bool:
+        """Remember *message_id*; False if it has already been handled."""
+        if message_id in self._recent_ids: return False
+        self._recent_ids[message_id] = None
+        while len(self._recent_ids) > RECENT_IDS_KEPT:
+            self._recent_ids.popitem(last=False)
+        return True
+
+    async def _advance_cursor(self, message: discord.Message) -> None:
+        """Note *message* as the newest one seen in its source channel."""
+        if self.router is None or self._resolve_bridge_for_message(message) is None: return
+        channel_id = message.channel.id
+        if message.id <= self._last_seen.get(channel_id, 0): return
+        self._last_seen[channel_id] = message.id
+        await database.advance_source_cursor(self.router.db_path, self.name, channel_id, message.id)
+
+    def _start_catch_up(self) -> None:
+        if self._catch_up_task is not None and not self._catch_up_task.done(): return
+        self._catch_up_task = asyncio.create_task(self._run_catch_up(), name="discord-catch-up")
+
+    async def _run_catch_up(self) -> None:
+        try:
+            total = await self._catch_up()
+            if total: logger.info("Discord catch-up finished: %d missed message(s) handled", total)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error("Discord catch-up crashed: %s", exc, exc_info=True)
+
+    async def _catch_up(self) -> int:
+        """Handle messages the source channels received while the bot was
+        not listening. Returns how many were handled."""
+        cfg = platform_catch_up_config(self.platform_config)
+        if cfg is None or self.router is None: return 0
+        stored = await database.get_source_cursors(self.router.db_path, self.name)
+        oldest_allowed = _snowflake_at(time.time() - cfg["max_age_seconds"])
+        total = 0
+        for chat_id in self.my_chat_ids():
+            try:
+                total += await self._catch_up_channel(chat_id, stored, oldest_allowed, cfg["max_messages"])
+            except Exception as exc:
+                logger.warning("Discord catch-up failed for chat %s: %s", chat_id, exc)
+        return total
+
+    async def _catch_up_channel(self, chat_id, stored: dict[str, int], oldest_allowed: int, max_messages: int) -> int:
+        channel = await self._resolve_source_channel(chat_id)
+        if channel is None:
+            logger.debug("Discord catch-up: chat %s not reachable — skipped", chat_id)
+            return 0
+        newest = getattr(channel, "last_message_id", None)
+        newest = newest if isinstance(newest, int) else None
+        last_seen = max(int(stored.get(str(channel.id), 0)), self._last_seen.get(channel.id, 0))
+
+        if not last_seen:
+            # Never listened here before: there is no "missed" to speak of.
+            # Start counting from the channel's current newest message.
+            if newest:
+                self._last_seen[channel.id] = newest
+                await database.advance_source_cursor(self.router.db_path, self.name, channel.id, newest)
+            return 0
+        self._last_seen[channel.id] = last_seen
+        if newest is not None and newest <= last_seen: return 0
+
+        # Newest `max_messages` messages after the cursor (and the age cut-off).
+        after = discord.Object(id=max(last_seen, oldest_allowed))
+        fetched = [m async for m in channel.history(limit=max_messages, after=after, oldest_first=False)]
+        missed = sorted((m for m in fetched if m.id not in self._recent_ids), key=lambda m: m.id)
+        theirs = sum(1 for m in missed if m.author != self._bot.user)
+        if theirs:
+            logger.info(
+                "Discord catch-up: %d missed message(s) in %s%s",
+                theirs, safe_for_log(str(getattr(channel, "name", None) or chat_id)),
+                " (limit reached — older ones skipped)" if len(fetched) >= max_messages else "",
+            )
+        handled = 0
+        for message in missed:
+            if not self._first_sight(message.id): continue
+            await self._advance_cursor(message)
+            if message.author == self._bot.user: continue  # our own bridged copies
+            try:
+                await self._dispatch_message(message)
+                handled += 1
+            except Exception as exc:
+                logger.error("Discord catch-up: message %s failed: %s", message.id, exc, exc_info=True)
+        return handled
+
+    async def _resolve_source_channel(self, chat_id):
+        """Return the channel behind a configured source id: a channel id,
+        or — for DM bridges — a user id (see _resolve_bridge_for_message)."""
+        channel = self._bot.get_channel(chat_id)
+        if channel is not None: return channel
+        try:
+            return await self._bot.fetch_channel(chat_id)
+        except Exception:
+            pass
+        try:
+            user = self._bot.get_user(chat_id) or await self._bot.fetch_user(chat_id)
+            return user.dm_channel or await user.create_dm()
+        except Exception:
+            return None
 
     # Incoming events
     async def _resolve_parent(self, message: discord.Message) -> discord.Message | None:
@@ -351,7 +481,7 @@ class DiscordPlatform(BasePlatform):
         if snapshots:
             candidates += list(getattr(snapshots[0], "attachments", []) or [])
         for att in candidates:
-            if getattr(att, "duration_secs", None) is not None:
+            if getattr(att, "duration", None) is not None or getattr(att, "duration_secs", None) is not None:
                 return att
             ctype = (getattr(att, "content_type", "") or "").lower()
             if ctype.startswith("audio/ogg") and (att.filename or "").startswith("voice-message"):
@@ -369,7 +499,7 @@ class DiscordPlatform(BasePlatform):
         vt_cfg = platform_voice_transcription_config(self.platform_config)
         if vt_cfg is None: return None
 
-        dur = getattr(att, "duration_secs", None) or 0
+        dur = getattr(att, "duration", None) or getattr(att, "duration_secs", None) or 0
         max_dur = vt_cfg["max_duration_seconds"]
         if max_dur and dur > max_dur:
             logger.info("Voice from %s exceeds %.0fs max — skipping transcription",
@@ -885,4 +1015,5 @@ class DiscordPlatform(BasePlatform):
         self._register_handlers()
 
     async def stop(self) -> None:
+        if self._catch_up_task is not None: self._catch_up_task.cancel()
         await self._bot.close()

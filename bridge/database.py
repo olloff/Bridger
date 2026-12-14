@@ -36,10 +36,35 @@ _CREATE_INDEX_CREATED_SQL = """
 CREATE INDEX IF NOT EXISTS idx_created_at ON message_map (created_at)
 """
 
+# Newest message seen per source chat. Lets a platform find out, after an
+# outage, which messages arrived while it was not listening.
+_CREATE_SOURCE_CURSOR_SQL = """
+CREATE TABLE IF NOT EXISTS source_cursor (
+    platform     TEXT NOT NULL,
+    chat_id      TEXT NOT NULL,
+    last_msg_id  INT  NOT NULL,
+    updated_at   INT  NOT NULL,
+    PRIMARY KEY (platform, chat_id)
+)
+"""
+
+# The cursor only ever moves forward, whatever order the writes land in.
+_ADVANCE_SOURCE_CURSOR_SQL = """
+INSERT INTO source_cursor (platform, chat_id, last_msg_id, updated_at)
+VALUES (?, ?, ?, ?)
+ON CONFLICT (platform, chat_id) DO UPDATE SET
+    last_msg_id = excluded.last_msg_id,
+    updated_at  = excluded.updated_at
+WHERE excluded.last_msg_id > source_cursor.last_msg_id
+"""
+
+_SELECT_SOURCE_CURSORS_SQL = "SELECT chat_id, last_msg_id FROM source_cursor WHERE platform = ?"
+
 async def init_db(db_path: str) -> None:
     """Create the message_map table and indexes if they do not exist."""
     async with aiosqlite.connect(db_path) as db:
         await db.execute(_CREATE_MESSAGE_MAP_SQL)
+        await db.execute(_CREATE_SOURCE_CURSOR_SQL)
         await db.execute(_CREATE_INDEX_SOURCE_SQL)
         await db.execute(_CREATE_INDEX_TARGET_SQL)
         await db.execute(_CREATE_INDEX_CREATED_SQL)
@@ -194,6 +219,33 @@ async def prune_old_mappings(db_path: str, older_than_seconds: float) -> int:
     except Exception:
         logger.warning("prune_old_mappings failed", exc_info=True)
         return 0
+
+async def advance_source_cursor(db_path: str, platform: str, chat_id, msg_id: int) -> None:
+    """Record *msg_id* as the newest message seen in *chat_id* on *platform*.
+
+    A lower id than the stored one is ignored. Failures are swallowed: the
+    cursor is a convenience for catch-up, never a reason to drop a message."""
+    try:
+        async with aiosqlite.connect(db_path) as db:
+            await db.execute(_CREATE_SOURCE_CURSOR_SQL)
+            await db.execute(
+                _ADVANCE_SOURCE_CURSOR_SQL,
+                (platform, str(chat_id), int(msg_id), int(time.time() * 1000)),
+            )
+            await db.commit()
+    except Exception:
+        logger.debug("advance_source_cursor failed", exc_info=True)
+
+async def get_source_cursors(db_path: str, platform: str) -> dict[str, int]:
+    """Return ``{chat_id (as text): newest seen message id}`` for *platform*."""
+    try:
+        async with aiosqlite.connect(db_path) as db:
+            await db.execute(_CREATE_SOURCE_CURSOR_SQL)
+            async with db.execute(_SELECT_SOURCE_CURSORS_SQL, (platform,)) as cur:
+                return {str(chat_id): int(msg_id) for chat_id, msg_id in await cur.fetchall()}
+    except Exception:
+        logger.debug("get_source_cursors failed", exc_info=True)
+        return {}
 
 async def is_message_bridged(
     db_path: str,
